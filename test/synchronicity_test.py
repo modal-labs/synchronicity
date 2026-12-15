@@ -899,3 +899,73 @@ def test_instance_method_called_on_class_passes_through(synchronizer):
 
     with pytest.raises(TypeError, match="missing 1 required positional argument: 'x'"):
         Bar.bar("foo")
+
+
+class _InterruptWhileScheduling(BaseException):
+    pass
+
+
+def test_blocking_call_interrupted_while_scheduling(synchronizer, monkeypatch):
+    # A signal can be handled inside run_coroutine_threadsafe after the coroutine is already queued
+    # on the synchronizer loop, before the caller has a future to wait on. The queued call must still
+    # be cancelled, and its cancellation handling must finish before the interrupt reaches the caller.
+    states = []
+
+    async def long_running():
+        try:
+            await asyncio.sleep(2)
+        except asyncio.CancelledError:
+            states.append("cancelled")
+            await asyncio.sleep(0.1)
+            states.append("handled cancellation")
+            raise
+        finally:
+            states.append("done")
+
+    blocking = synchronizer.create_blocking(long_running)
+    original = asyncio.run_coroutine_threadsafe
+
+    def schedule_then_interrupt(coro, loop):
+        original(coro, loop)
+        raise _InterruptWhileScheduling()
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", schedule_then_interrupt)
+    with pytest.raises(_InterruptWhileScheduling):
+        blocking()
+    assert states == ["cancelled", "handled cancellation", "done"]
+
+
+def test_blocking_call_interrupted_while_scheduling_with_late_handoff(synchronizer, monkeypatch):
+    # If the task is handed back only after the cancellation grace period has expired, no cancellation
+    # was requested, so the interrupt must reach the caller without waiting for the task to finish.
+    synchronizer._cancellation_future_transfer_seconds = 0.01
+    loop = synchronizer._get_loop(start=True)
+
+    async def runs_until_cancelled():
+        await asyncio.sleep(10)
+
+    blocking = synchronizer.create_blocking(runs_until_cancelled)
+    original_schedule = asyncio.run_coroutine_threadsafe
+
+    def schedule_then_interrupt(coro, loop):
+        original_schedule(coro, loop)
+        raise _InterruptWhileScheduling()
+
+    original_result = concurrent.futures.Future.result
+
+    def result_with_late_handoff(self, timeout=None):
+        try:
+            return original_result(self, timeout)
+        except concurrent.futures.TimeoutError:
+            if timeout == synchronizer._cancellation_future_transfer_seconds:
+                original_result(self)  # the handoff lands right after the grace period expires
+            raise
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", schedule_then_interrupt)
+    monkeypatch.setattr(concurrent.futures.Future, "result", result_with_late_handoff)
+    # keep the loop busy so the handoff misses the grace period
+    loop.call_soon_threadsafe(time.sleep, 0.2)
+    t0 = time.monotonic()
+    with pytest.raises(_InterruptWhileScheduling):
+        blocking()
+    assert time.monotonic() - t0 < 5

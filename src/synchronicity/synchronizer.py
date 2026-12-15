@@ -501,15 +501,22 @@ Traceback:{self._thread_traceback}"""
         loop = self._get_loop(start=True)
 
         inner_task_fut = concurrent.futures.Future()
+        # Settled when the inner task finishes, so an interrupt that arrives before `fut` exists can still
+        # wait for the task's cancellation handling to complete.
+        inner_task_cancelled_fut: concurrent.futures.Future = concurrent.futures.Future()
 
         async def wrapper_coro():
             # this wrapper is needed since run_coroutine_threadsafe *only* accepts coroutines
             inner_task = loop.create_task(coro)
+            inner_task.add_done_callback(lambda _: inner_task_cancelled_fut.set_result(None))
             inner_task_fut.set_result(inner_task)  # sends the task itself to the origin thread
             return await inner_task
 
-        fut = asyncio.run_coroutine_threadsafe(wrapper_coro(), loop)
+        fut: typing.Optional[concurrent.futures.Future] = None
         try:
+            # Scheduling is inside the try: an interrupt can arrive after the coroutine is queued but before
+            # run_coroutine_threadsafe returns, and the queued task must still be cancelled below.
+            fut = asyncio.run_coroutine_threadsafe(wrapper_coro(), loop)
             if sys.platform == "win32":
                 while 1:
                     try:
@@ -523,16 +530,18 @@ Traceback:{self._thread_traceback}"""
         except BaseException as exc:
             # If `fut.done()` is True, then (1) the exception was raised from user code, and (2) we
             # don't need to do any cleanup as the future has already completed.
-            if fut.done():
+            if fut is not None and fut.done():
                 raise exc
 
             # in case there is a different exception while we are waiting,
             # we cancel the *underlying* coro_task (unlike what fut.cancel() would do)
             # and then wait for the *wrapper* coroutine to get a result back, which
             # happens after the cancellation resolves
+            cancel_requested = False
             if inner_task_fut.done():
                 inner_task: asyncio.Task = inner_task_fut.result()
                 loop.call_soon_threadsafe(inner_task.cancel)
+                cancel_requested = True
             else:
                 # it's possible that the interrupt has raced with scheduling the task on the other
                 # thread, so give it a grace period to complete
@@ -542,6 +551,15 @@ Traceback:{self._thread_traceback}"""
                     pass
                 else:
                     loop.call_soon_threadsafe(inner_task.cancel)
+                    cancel_requested = True
+
+            if fut is None:
+                # The interrupt arrived during scheduling, so there is no wrapper future to wait on. Wait for the
+                # task to finish its cancellation handling, as the path below does. A task that was not
+                # cancelled could run indefinitely, so it is not waited on.
+                if cancel_requested:
+                    inner_task_cancelled_fut.result()
+                raise exc
 
             try:
                 value = fut.result()
