@@ -54,7 +54,9 @@ class MethodWithAio:
         bound_aio_func = wraps_by_interface(Interface._ASYNC_WITH_BLOCKING_TYPES, self._aio_func)(
             functools.partial(self._aio_func, bind_var)
         )  # bound async function
-        self._synchronizer._update_wrapper(bound_func, self._func, interface=Interface._ASYNC_WITH_BLOCKING_TYPES)
+        self._synchronizer._update_wrapper(
+            bound_aio_func, self._aio_func, interface=Interface._ASYNC_WITH_BLOCKING_TYPES
+        )
         bound_func.aio = bound_aio_func
         return bound_func
 
