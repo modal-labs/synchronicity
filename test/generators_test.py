@@ -63,6 +63,39 @@ def test_bidirectional_generator_sync(synchronizer):
         gen.send(42 * 42)
 
 
+def _payload_generator(synchronizer, translate):
+    class Payload:
+        pass
+
+    async def receive(initial):
+        direct = yield isinstance(initial, Payload)
+        nested = yield direct is initial
+        yield nested["items"][0] is initial
+
+    if not translate:
+        synchronizer.no_input_translation(receive)
+    return synchronizer.wrap(receive), synchronizer.wrap(Payload)()
+
+
+@pytest.mark.parametrize("translate", [True, False])
+def test_generator_send_translates_input(synchronizer, translate):
+    receive, payload = _payload_generator(synchronizer, translate)
+    with contextlib.closing(receive(payload)) as gen:
+        assert next(gen) is translate
+        assert gen.send(payload)
+        assert gen.send({"items": [payload]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("translate", [True, False])
+async def test_generator_asend_translates_input(synchronizer, translate):
+    receive, payload = _payload_generator(synchronizer, translate)
+    async with contextlib.aclosing(receive.aio(payload)) as gen:
+        assert (await anext(gen)) is translate
+        assert await gen.asend(payload)
+        assert await gen.asend({"items": [payload]})
+
+
 async def athrow_example_gen():
     try:
         await asyncio.sleep(0.1)
