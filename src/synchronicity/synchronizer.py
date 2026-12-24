@@ -692,6 +692,9 @@ Traceback:{self._thread_traceback}"""
                     except BaseException as exc:
                         value = exc
                         is_exc = True
+                    else:
+                        if value is not None and getattr(original_func, self._input_translation_attr, True):
+                            value = self._translate_in(value)
         finally:
             # During interpreter shutdown, blocking here can deadlock.
             if not sys.is_finalizing():
@@ -731,6 +734,9 @@ Traceback:{self._thread_traceback}"""
                     except BaseException as exc:
                         value = exc
                         is_exc = True
+                    else:
+                        if value is not None and getattr(original_func, self._input_translation_attr, True):
+                            value = self._translate_in(value)
         finally:
             # During interpreter shutdown, blocking here can deadlock.
             if not sys.is_finalizing():
