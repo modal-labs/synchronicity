@@ -1,3 +1,4 @@
+import ast
 import collections
 import functools
 import importlib
@@ -57,6 +58,22 @@ def nested_docstring_func():
 
 def deranged_docstring_func():
     """I have \""" and also ''' for some reason"""
+
+
+def trailing_quote_docstring_func():
+    """Say "hello\""""
+
+
+def backslash_docstring_func():
+    """Reads C:\\Users\\me and splits on \\n"""
+
+
+def trailing_backslash_docstring_func():
+    """Splits on \\"""
+
+
+def nested_trailing_quote_docstring_func():
+    """Has \""" and ends with 'x'"""
 
 
 class SingleLineDocstringClass:
@@ -820,6 +837,20 @@ def test_docstrings():
     with pytest.warns(UserWarning, match="both \"\"\" and ''' quote blocks"):
         src = _function_source(deranged_docstring_func)
         assert '"""' not in src
+
+
+@pytest.mark.parametrize(
+    "func",
+    [
+        trailing_quote_docstring_func,
+        backslash_docstring_func,
+        trailing_backslash_docstring_func,
+        nested_trailing_quote_docstring_func,
+    ],
+)
+def test_docstring_quotes_and_backslashes_round_trip(func):
+    (func_def,) = ast.parse(_function_source(func)).body
+    assert ast.get_docstring(func_def) == func.__doc__
 
 
 def test_pathlib():

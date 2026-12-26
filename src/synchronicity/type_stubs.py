@@ -538,6 +538,9 @@ class StubEmitter:
                 quotes = "'''"
             else:
                 quotes = '"""'
+            docstring = docstring.replace("\\", "\\\\")  # keep backslashes from being read as escapes in the stub
+            if docstring.endswith(quotes[0]):
+                docstring = f"{docstring[:-1]}\\{quotes[0]}"  # don't let a trailing quote merge with the end-quotes
             docstring = textwrap.indent(f"{quotes}{docstring}{end}{quotes}", indentation)
         return docstring
 
