@@ -562,12 +562,10 @@ Traceback:{self._thread_traceback}"""
                 raise exc
 
             try:
-                value = fut.result()
+                fut.result()
             except concurrent.futures.CancelledError as expected_cancellation:
-                # we *expect* this cancellation, but defer to the passed coro to potentially
-                # intercept and treat the cancellation some other way
                 expected_cancellation.__suppress_context__ = True
-                raise exc  # if cancel - re-raise the original BaseException again
+            raise exc  # re-raise even if the task completed before cancel ran on the loop
 
         if getattr(original_func, self._output_translation_attr, True):
             return self._translate_out(value)

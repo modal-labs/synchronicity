@@ -969,3 +969,32 @@ def test_blocking_call_interrupted_while_scheduling_with_late_handoff(synchroniz
     with pytest.raises(_InterruptWhileScheduling):
         blocking()
     assert time.monotonic() - t0 < 5
+
+
+def test_blocking_call_interrupted_just_before_completion_still_raises(synchronizer, monkeypatch):
+    # If an interrupt arrives while waiting on fut.result() and the task completes normally before
+    # inner_task.cancel() runs on the synchronizer loop, the interrupt must still reach the caller.
+    started = threading.Event()
+    release = threading.Event()
+
+    async def finishes_before_cancel():
+        started.set()
+        release.wait()
+        return "value"
+
+    blocking = synchronizer.create_blocking(finishes_before_cancel)
+    original_result = concurrent.futures.Future.result
+    interrupted = False
+
+    def result_interrupted_then_completes(self, timeout=None):
+        nonlocal interrupted
+        if not interrupted and started.wait(timeout=5):
+            interrupted = True
+            raise KeyboardInterrupt()
+        if interrupted and not self.done():
+            release.set()
+        return original_result(self, timeout)
+
+    monkeypatch.setattr(concurrent.futures.Future, "result", result_interrupted_then_completes)
+    with pytest.raises(KeyboardInterrupt):
+        blocking()
