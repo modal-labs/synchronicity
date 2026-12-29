@@ -478,7 +478,7 @@ Traceback:{self._thread_traceback}"""
 
         return unwrap_coro()
 
-    def _run_function_sync(self, coro, original_func):
+    def _run_function_sync(self, coro, original_func, *, on_interrupted_completion=None):
         if self._is_inside_loop():
             # calling another async function of the same loop would deadlock here since
             # we are in a non-yielding sync function, so error early instead!
@@ -528,9 +528,18 @@ Traceback:{self._thread_traceback}"""
             else:
                 value = fut.result()
         except BaseException as exc:
-            # If `fut.done()` is True, then (1) the exception was raised from user code, and (2) we
-            # don't need to do any cleanup as the future has already completed.
+
+            def _cleanup_completed(interrupted_exc: BaseException):
+                if on_interrupted_completion is not None:
+                    cleanup_coro = on_interrupted_completion(interrupted_exc)
+                    if inspect.iscoroutine(cleanup_coro):
+                        self._run_function_sync(cleanup_coro, original_func)
+
+            # If `fut.done()` is True, then either (1) user code raised the exception, or (2) an
+            # interrupt arrived just as the future completed with a value.
             if fut is not None and fut.done():
+                if not fut.cancelled() and fut.exception() is None:
+                    _cleanup_completed(exc)
                 raise exc
 
             # in case there is a different exception while we are waiting,
@@ -559,15 +568,17 @@ Traceback:{self._thread_traceback}"""
                 # cancelled could run indefinitely, so it is not waited on.
                 if cancel_requested:
                     inner_task_cancelled_fut.result()
+                    if not inner_task.cancelled() and inner_task.exception() is None:
+                        _cleanup_completed(exc)
                 raise exc
 
             try:
-                value = fut.result()
-            except concurrent.futures.CancelledError as expected_cancellation:
-                # we *expect* this cancellation, but defer to the passed coro to potentially
-                # intercept and treat the cancellation some other way
-                expected_cancellation.__suppress_context__ = True
-                raise exc  # if cancel - re-raise the original BaseException again
+                fut.result()
+            except concurrent.futures.CancelledError:
+                pass
+            else:
+                _cleanup_completed(exc)
+            raise exc
 
         if getattr(original_func, self._output_translation_attr, True):
             return self._translate_out(value)
@@ -765,6 +776,7 @@ Traceback:{self._thread_traceback}"""
         unwrap_user_excs=True,
         target_module=None,
         include_aio_interface=True,
+        on_interrupted_completion=None,
     ):
         if hasattr(f, self._original_attr):
             if self._multiwrap_warning:
@@ -815,7 +827,12 @@ Traceback:{self._thread_traceback}"""
                 elif interface == Interface.BLOCKING:
                     # This is the exit point, so we need to unwrap the exception here
                     try:
-                        return self._run_function_sync(res, f)
+                        cleanup = (
+                            (lambda exc: on_interrupted_completion(args[0], exc))
+                            if on_interrupted_completion is not None and args
+                            else None
+                        )
+                        return self._run_function_sync(res, f, on_interrupted_completion=cleanup)
                     except StopAsyncIteration as exc:
                         # this is a special case for handling __next__ wrappers around
                         # __anext__ that raises StopAsyncIteration
@@ -881,6 +898,7 @@ Traceback:{self._thread_traceback}"""
         interface,
         allow_futures=True,
         include_aio_interface=True,
+        on_interrupted_completion=None,
     ):
         if getattr(method, synchronizer_self._nowrap_attr, None):
             # This method is marked as non-wrappable
@@ -891,6 +909,7 @@ Traceback:{self._thread_traceback}"""
             interface,
             allow_futures=allow_futures,
             unwrap_user_excs=False,
+            on_interrupted_completion=on_interrupted_completion,
         )
 
         @wraps_by_interface(interface, wrapped_method)
@@ -990,11 +1009,25 @@ Traceback:{self._thread_traceback}"""
         for k, v in cls.__dict__.items():
             if k in _BUILTIN_ASYNC_METHODS:
                 k_sync = _BUILTIN_ASYNC_METHODS[k]
+                # If __aenter__ finishes right as an interrupt arrives, Python skips __exit__,
+                # so run __aexit__ here before re-raising to avoid leaking the acquired resource.
+                on_interrupted_completion = (
+                    (
+                        lambda instance, exc: (
+                            instance.__aexit__(type(exc), exc, exc.__traceback__)
+                            if hasattr(instance, "__aexit__")
+                            else None
+                        )
+                    )
+                    if k == "__aenter__"
+                    else None
+                )
                 new_dict[k_sync] = self._wrap_proxy_method(
                     v,
                     Interface.BLOCKING,
                     allow_futures=False,
                     include_aio_interface=False,
+                    on_interrupted_completion=on_interrupted_completion,
                 )
                 new_dict[k] = self._wrap_proxy_method(
                     v,
