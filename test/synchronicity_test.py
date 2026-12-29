@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import contextlib
 import gc
 import inspect
 import logging
@@ -971,30 +972,74 @@ def test_blocking_call_interrupted_while_scheduling_with_late_handoff(synchroniz
     assert time.monotonic() - t0 < 5
 
 
-def test_blocking_call_interrupted_just_before_completion_still_raises(synchronizer, monkeypatch):
-    # If an interrupt arrives while waiting on fut.result() and the task completes normally before
-    # inner_task.cancel() runs on the synchronizer loop, the interrupt must still reach the caller.
-    started = threading.Event()
-    release = threading.Event()
-
-    async def finishes_before_cancel():
-        started.set()
-        release.wait()
-        return "value"
-
-    blocking = synchronizer.create_blocking(finishes_before_cancel)
+def test_blocking_call_interrupted_on_completion_reraises_and_exits_cm(synchronizer, monkeypatch):
+    # Block the synchronizer loop thread so inner_task.cancel() stays queued until release is set.
     original_result = concurrent.futures.Future.result
-    interrupted = False
+    events: list[str] = []
 
-    def result_interrupted_then_completes(self, timeout=None):
-        nonlocal interrupted
-        if not interrupted and started.wait(timeout=5):
-            interrupted = True
-            raise KeyboardInterrupt()
-        if interrupted and not self.done():
-            release.set()
-        return original_result(self, timeout)
+    def arm(started, release=None):
+        interrupted = False
 
-    monkeypatch.setattr(concurrent.futures.Future, "result", result_interrupted_then_completes)
-    with pytest.raises(KeyboardInterrupt):
-        blocking()
+        def result_with_interrupt(self, timeout=None):
+            nonlocal interrupted
+            if not interrupted:
+                assert started.wait(timeout=5)
+                interrupted = True
+                raise KeyboardInterrupt()
+            if release is not None and not self.done():
+                release.set()
+            return original_result(self, timeout)
+
+        monkeypatch.setattr(concurrent.futures.Future, "result", result_with_interrupt)
+
+    for swallow_cancel in (False, True):
+        started, release = threading.Event(), threading.Event()
+        released = False
+
+        async def coro(swallow=swallow_cancel, s=started, r=release):
+            nonlocal released
+            s.set()
+            if swallow:
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    return "handled"
+            released = r.wait(timeout=5)
+            return "value"
+
+        arm(started, None if swallow_cancel else release)
+        with pytest.raises(KeyboardInterrupt):
+            synchronizer.create_blocking(coro)()
+        assert swallow_cancel or released
+
+    class _Resource:
+        async def __aenter__(self):
+            events.append("enter")
+            started.set()
+            assert release.wait(timeout=5)
+
+        async def __aexit__(self, exc_type, exc, tb):
+            events.append(f"exit:{exc_type.__name__ if exc_type else None}")
+
+    @contextlib.asynccontextmanager
+    async def _gen_resource():
+        events.append("enter")
+        started.set()
+        assert release.wait(timeout=5)
+        try:
+            yield "resource"
+        finally:
+            events.append("exit:finally")
+
+    Resource, gen_resource = synchronizer.wrap(_Resource), synchronizer.create_blocking(_gen_resource)
+    for cm_factory, expected in (
+        (Resource, ["enter", "exit:KeyboardInterrupt"]),
+        (gen_resource, ["enter", "exit:finally"]),
+    ):
+        events.clear()
+        started, release = threading.Event(), threading.Event()
+        arm(started, release)
+        with pytest.raises(KeyboardInterrupt):
+            with cm_factory():
+                events.append("body")
+        assert events == expected
