@@ -533,7 +533,7 @@ Traceback:{self._thread_traceback}"""
                 if on_interrupted_completion is not None:
                     cleanup_coro = on_interrupted_completion(interrupted_exc)
                     if inspect.iscoroutine(cleanup_coro):
-                        asyncio.run_coroutine_threadsafe(cleanup_coro, loop).result()
+                        self._run_function_sync(cleanup_coro, original_func)
 
             # If `fut.done()` is True, then either (1) user code raised the exception, or (2) an
             # interrupt arrived just as the future completed with a value.
@@ -1012,8 +1012,14 @@ Traceback:{self._thread_traceback}"""
                 # If __aenter__ finishes right as an interrupt arrives, Python skips __exit__,
                 # so run __aexit__ here before re-raising to avoid leaking the acquired resource.
                 on_interrupted_completion = (
-                    (lambda instance, exc: instance.__aexit__(type(exc), exc, exc.__traceback__))
-                    if k == "__aenter__" and hasattr(cls, "__aexit__")
+                    (
+                        lambda instance, exc: (
+                            instance.__aexit__(type(exc), exc, exc.__traceback__)
+                            if hasattr(instance, "__aexit__")
+                            else None
+                        )
+                    )
+                    if k == "__aenter__"
                     else None
                 )
                 new_dict[k_sync] = self._wrap_proxy_method(

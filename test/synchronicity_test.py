@@ -1012,14 +1012,17 @@ def test_blocking_call_interrupted_on_completion_reraises_and_exits_cm(synchroni
             synchronizer.create_blocking(coro)()
         assert swallow_cancel or released
 
-    class _Resource:
+    class _BaseResource:
         async def __aenter__(self):
             events.append("enter")
             started.set()
             assert release.wait(timeout=5)
 
+    class _Resource(_BaseResource):
         async def __aexit__(self, exc_type, exc, tb):
             events.append(f"exit:{exc_type.__name__ if exc_type else None}")
+            if exc is not None:
+                raise exc
 
     @contextlib.asynccontextmanager
     async def _gen_resource():
@@ -1043,3 +1046,9 @@ def test_blocking_call_interrupted_on_completion_reraises_and_exits_cm(synchroni
             with cm_factory():
                 events.append("body")
         assert events == expected
+
+    async def ping():
+        return "ok"
+
+    # Re-raising KeyboardInterrupt inside __aexit__ must not kill the synchronizer loop thread.
+    assert synchronizer.create_blocking(ping)() == "ok"
